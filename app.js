@@ -130,6 +130,76 @@ async function sharpen(canvas, amount = 0.5) {
   return canvas;
 }
 
+/* ---------- Sharp-edge engine (keeps designs crisp, never "japsa") ---------- */
+const EDGE = { photo: { a: 0.7, t: 3, r: 0.8 }, smart: { a: 1.1, t: 5, r: 1.0 }, art: { a: 1.6, t: 6, r: 1.2 } };
+const CAN_FILTER = "filter" in makeCanvas(1, 1).getContext("2d");
+function blurCopy(src, r) {
+  const b = makeCanvas(src.width, src.height), x = b.getContext("2d");
+  x.imageSmoothingQuality = "high";
+  if (CAN_FILTER) { x.drawImage(src, 0, 0); x.filter = `blur(${r}px)`; x.drawImage(src, 0, 0); x.filter = "none"; }
+  else { const f = Math.max(2, Math.round(r * 2)), s = makeCanvas(Math.ceil(src.width / f), Math.ceil(src.height / f)), sx = s.getContext("2d"); sx.imageSmoothingQuality = "high"; sx.drawImage(src, 0, 0, s.width, s.height); x.drawImage(s, 0, 0, src.width, src.height); }
+  return b;
+}
+// Luma-only unsharp mask: soft threshold (leaves flat areas/noise alone) + local min/max clamp (no halos, no colour fringes)
+async function edgeSharpen(canvas, mode, k = 1) {
+  const P = EDGE[mode]; if (!P) return canvas;
+  const w = canvas.width, h = canvas.height, amount = P.a * k, thr = P.t, M = 6, x = canvas.getContext("2d");
+  const bx = blurCopy(canvas, P.r).getContext("2d", { willReadFrequently: true }), BH = Math.max(32, Math.floor(1.5e6 / w));
+  for (let y0 = 0; y0 < h; y0 += BH) {
+    const ya = Math.max(0, y0 - 1), yb = Math.min(h, y0 + BH + 1), bh = yb - ya, ye = Math.min(h, y0 + BH);
+    const s = x.getImageData(0, ya, w, bh).data, bl = bx.getImageData(0, ya, w, bh).data, o = new Uint8ClampedArray(s), L = new Float32Array(w * bh);
+    for (let i = 0, j = 0; j < L.length; i += 4, j++) L[j] = 0.299 * s[i] + 0.587 * s[i + 1] + 0.114 * s[i + 2];
+    for (let y = y0; y < ye; y++) {
+      const ly = y - ya;
+      for (let xx = 0; xx < w; xx++) {
+        const idx = ly * w + xx, i = idx * 4; if (s[i + 3] < 8) continue;
+        const l = L[idx]; let d = l - (0.299 * bl[i] + 0.587 * bl[i + 1] + 0.114 * bl[i + 2]); const ad = Math.abs(d);
+        if (ad < thr) d *= ad / thr;
+        let nl = l + amount * d, mn = 255, mx = 0;
+        for (let j = -1; j <= 1; j++) { const yy = ly + j; if (yy < 0 || yy >= bh) continue;
+          for (let m = -1; m <= 1; m++) { const xm = xx + m; if (xm < 0 || xm >= w) continue; const v = L[yy * w + xm]; if (v < mn) mn = v; if (v > mx) mx = v; } }
+        if (nl < mn - M) nl = mn - M; else if (nl > mx + M) nl = mx + M;
+        const dl = nl - l; o[i] = s[i] + dl; o[i + 1] = s[i + 1] + dl; o[i + 2] = s[i + 2] + dl;
+      }
+    }
+    x.putImageData(new ImageData(o, w, bh), 0, ya, 0, y0 - ya, w, ye - y0); await tick();
+  }
+  return canvas;
+}
+// Edge-preserving noise/JPEG-block cleaner (3x3 bilateral), run BEFORE enlarging so artifacts are not magnified
+async function denoise(canvas, sigma) {
+  const w = canvas.width, h = canvas.height, x = canvas.getContext("2d"), BH = Math.max(32, Math.floor(1.5e6 / w)), s2 = (sigma * 3) ** 2;
+  for (let y0 = 0; y0 < h; y0 += BH) {
+    const ya = Math.max(0, y0 - 1), yb = Math.min(h, y0 + BH + 1), bh = yb - ya, ye = Math.min(h, y0 + BH);
+    const s = x.getImageData(0, ya, w, bh).data, o = new Uint8ClampedArray(s);
+    for (let y = y0; y < ye; y++) {
+      const ly = y - ya;
+      for (let xx = 0; xx < w; xx++) {
+        const i = (ly * w + xx) * 4; if (s[i + 3] < 8) continue;
+        const r0 = s[i], g0 = s[i + 1], b0 = s[i + 2]; let r = 0, g = 0, b = 0, ws = 0;
+        for (let j = -1; j <= 1; j++) { const yy = ly + j; if (yy < 0 || yy >= bh) continue;
+          for (let m = -1; m <= 1; m++) { const xm = xx + m; if (xm < 0 || xm >= w) continue;
+            const k = (yy * w + xm) * 4, d = Math.abs(s[k] - r0) + Math.abs(s[k + 1] - g0) + Math.abs(s[k + 2] - b0), wt = 1 / (1 + (d * d) / s2);
+            r += s[k] * wt; g += s[k + 1] * wt; b += s[k + 2] * wt; ws += wt; } }
+        o[i] = r / ws; o[i + 1] = g / ws; o[i + 2] = b / ws;
+      }
+    }
+    x.putImageData(new ImageData(o, w, bh), 0, ya, 0, y0 - ya, w, ye - y0); await tick();
+  }
+  return canvas;
+}
+// Enlarge in x2 steps and re-sharpen edges after every step, so edges stay crisp at 2K/4K/8K
+async function smartResize(c, tw, th, mode, offAmt = 0.4) {
+  if (c.width === tw && c.height === th) return c;
+  const grow = tw > c.width;
+  if (!grow || mode === "off") { c = resizeTo(c, tw, th); return grow ? sharpen(c, offAmt) : c; }
+  while (c.width < tw) {
+    const nw = Math.min(tw, c.width * 2), nh = nw === tw ? th : Math.round((th * nw) / tw);
+    c = resizeTo(c, nw, nh); status("Sharpening edges..."); c = await edgeSharpen(c, mode);
+  }
+  return c;
+}
+
 /* ---------- Converters ---------- */
 async function doConvert(file, { img }) {
   const [mime, ext] = CONVERT[state.tool], q = +$("#quality").value / 100;
@@ -138,7 +208,7 @@ async function doConvert(file, { img }) {
   if (T > 0 && T !== long) {
     const [tw, th, shrunk] = fitDims(Math.round((c.width * T) / long), Math.round((c.height * T) / long));
     if (shrunk) status(`Resolution limited to ${Math.max(tw, th)}px by this device's memory.`);
-    const big = tw > c.width; c = resizeTo(c, tw, th); if (big) c = await sharpen(c, 0.4);
+    c = await smartResize(c, tw, th, $("#edge").value);
   }
   state.prog(0.3); c = await enhance(c, $("#enhance").value); state.prog(0.7);
   const blob = await toBlob(c, mime, mime === "image/png" ? undefined : q);
@@ -246,15 +316,17 @@ async function doUpscale(file, { img }) {
   while (m > 2 && W * m * H * m > MAX_PX) m--;
   const jpg = fmt === "jpg" || fmt === "jpeg";
   const alpha = !jpg && hasAlpha(src); // AI drops transparency, so keep alpha images on the fast path
+  const edge = $("#edge").value;
+  if (edge === "art" || edge === "smart") { status("Cleaning image noise..."); await denoise(src, edge === "art" ? 12 : 7); }
   let c = null, usedAI = false;
   if ($("#method").value === "ai" && W * m * H * m <= MAX_PX && !alpha) {
     try { c = await aiTiles(src, m, await getUpscaler(m)); usedAI = true; }
     catch (e) { if (e.message === "Cancelled") throw e; console.warn(e); status("AI model could not run, using Fast Upscale instead."); c = null; }
   } else if (alpha && $("#method").value === "ai") status("Transparent image: using Fast Upscale to keep transparency.");
   if (!c) c = src;
-  if (c.width !== tw || c.height !== th) c = resizeTo(c, tw, th);
+  if (usedAI) { if (c.width !== tw || c.height !== th) c = resizeTo(c, tw, th); if (edge !== "off") c = await edgeSharpen(c, edge, 0.6); }
+  else c = await smartResize(c, tw, th, edge, 0.55);
   state.prog(0.92);
-  if (!usedAI) c = await sharpen(c, 0.55);
   c = await enhance(c, $("#enhance").value);
   if (jpg) { const f = makeCanvas(c.width, c.height), x = f.getContext("2d"); x.fillStyle = "#fff"; x.fillRect(0, 0, f.width, f.height); x.drawImage(c, 0, 0); c = f; }
   const mime = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp" }[fmt];
